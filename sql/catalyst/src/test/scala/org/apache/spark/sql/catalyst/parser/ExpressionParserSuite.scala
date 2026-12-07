@@ -258,6 +258,15 @@ class ExpressionParserSuite extends AnalysisTest {
     assertEqual("a not like all ('foo%', 'b%')", $"a" notLikeAll("foo%", "b%"))
     assertEqual("not (a like all ('foo%', 'b%'))", !($"a" likeAll("foo%", "b%")))
 
+    withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
+      assertEqual(
+        "a like any (cast('foo%' as char(4)), cast('b%' as varchar(2)))",
+        $"a" likeAny("foo%", "b%"))
+      assertEqual(
+        "a like all (cast('foo%' as varchar(4)), cast('b%' as char(2)))",
+        $"a" likeAll("foo%", "b%"))
+    }
+
     Seq("any", "some", "all").foreach { quantifier =>
       checkError(
         exception = parseException(s"a like $quantifier()"),
@@ -305,6 +314,91 @@ class ExpressionParserSuite extends AnalysisTest {
     assertEqual("-a", -$"a")
     assertEqual("~a", ~$"a")
     assertEqual("-+~~a", -( +(~(~$"a"))))
+  }
+
+  test("JSON_VALUE expressions") {
+    import org.apache.spark.sql.catalyst.expressions.JsonValueBehavior
+    // Bare form (no clause) is an ordinary function call, routed through function resolution; the
+    // registered `json_value` built-in reconstructs the JsonValue when nothing shadows it.
+    assertEqual(
+      "json_value(a, '$.b')",
+      UnresolvedFunction("json_value", Seq($"a", Literal("$.b")), isDistinct = false))
+    // RETURNING.
+    assertEqual(
+      "json_value(a, '$.b' RETURNING INT)",
+      JsonValue($"a", "$.b", IntegerType, JsonValueBehavior.Null, JsonValueBehavior.Null,
+        None, None))
+    // ERROR ON EMPTY / ERROR ON ERROR.
+    assertEqual(
+      "json_value(a, '$.b' ERROR ON EMPTY ERROR ON ERROR)",
+      JsonValue($"a", "$.b", StringType, JsonValueBehavior.Error, JsonValueBehavior.Error,
+        None, None))
+    // DEFAULT ON EMPTY / DEFAULT ON ERROR carry expressions.
+    assertEqual(
+      "json_value(a, '$.b' DEFAULT 'x' ON EMPTY DEFAULT 'y' ON ERROR)",
+      JsonValue($"a", "$.b", StringType, JsonValueBehavior.Default, JsonValueBehavior.Default,
+        Some(Literal("x")), Some(Literal("y"))))
+  }
+
+  test("JSON_EXISTS expressions") {
+    import org.apache.spark.sql.catalyst.expressions.JsonExistsBehavior
+    // Bare form (no clause) is an ordinary function call, routed through function resolution.
+    assertEqual(
+      "json_exists(a, '$.b')",
+      UnresolvedFunction("json_exists", Seq($"a", Literal("$.b")), isDistinct = false))
+    assertEqual(
+      "json_exists(a, '$.b' TRUE ON ERROR)", JsonExists($"a", "$.b", JsonExistsBehavior.True))
+    assertEqual(
+      "json_exists(a, '$.b' FALSE ON ERROR)", JsonExists($"a", "$.b", JsonExistsBehavior.False))
+    assertEqual(
+      "json_exists(a, '$.b' UNKNOWN ON ERROR)",
+      JsonExists($"a", "$.b", JsonExistsBehavior.Unknown))
+    assertEqual(
+      "json_exists(a, '$.b' ERROR ON ERROR)", JsonExists($"a", "$.b", JsonExistsBehavior.Error))
+  }
+
+  test("JSON_QUERY expressions") {
+    import org.apache.spark.sql.catalyst.expressions.{JsonQueryBehavior, JsonQueryQuotes,
+      JsonQueryWrapper}
+    // Bare form (no clause) is an ordinary function call, routed through function resolution.
+    assertEqual(
+      "json_query(a, '$.b')",
+      UnresolvedFunction("json_query", Seq($"a", Literal("$.b")), isDistinct = false))
+    // WITH ARRAY WRAPPER defaults to UNCONDITIONAL; the ARRAY word is optional.
+    assertEqual(
+      "json_query(a, '$.b' WITH ARRAY WRAPPER)",
+      JsonQuery($"a", "$.b", StringType, JsonQueryWrapper.Unconditional, JsonQueryQuotes.Keep,
+        JsonQueryBehavior.Null, JsonQueryBehavior.Null))
+    assertEqual(
+      "json_query(a, '$.b' WITH CONDITIONAL WRAPPER)",
+      JsonQuery($"a", "$.b", StringType, JsonQueryWrapper.Conditional, JsonQueryQuotes.Keep,
+        JsonQueryBehavior.Null, JsonQueryBehavior.Null))
+    // WITHOUT ARRAY WRAPPER with OMIT QUOTES.
+    assertEqual(
+      "json_query(a, '$.b' WITHOUT ARRAY WRAPPER OMIT QUOTES)",
+      JsonQuery($"a", "$.b", StringType, JsonQueryWrapper.Without, JsonQueryQuotes.Omit,
+        JsonQueryBehavior.Null, JsonQueryBehavior.Null))
+    // EMPTY ARRAY ON EMPTY / EMPTY OBJECT ON ERROR, plus RETURNING STRING.
+    assertEqual(
+      "json_query(a, '$.b' RETURNING STRING EMPTY ARRAY ON EMPTY EMPTY OBJECT ON ERROR)",
+      JsonQuery($"a", "$.b", StringType, JsonQueryWrapper.Without, JsonQueryQuotes.Keep,
+        JsonQueryBehavior.EmptyArray, JsonQueryBehavior.EmptyObject))
+    // The ARRAY word is optional in every wrapper spelling, and WITH alone means UNCONDITIONAL.
+    Seq("WITH WRAPPER", "WITH UNCONDITIONAL WRAPPER").foreach { spelling =>
+      assertEqual(
+        s"json_query(a, '$$.b' $spelling)",
+        JsonQuery($"a", "$.b", StringType, JsonQueryWrapper.Unconditional, JsonQueryQuotes.Keep,
+          JsonQueryBehavior.Null, JsonQueryBehavior.Null))
+    }
+    assertEqual(
+      "json_query(a, '$.b' WITHOUT WRAPPER)",
+      JsonQuery($"a", "$.b", StringType, JsonQueryWrapper.Without, JsonQueryQuotes.Keep,
+        JsonQueryBehavior.Null, JsonQueryBehavior.Null))
+    // Explicit NULL ON EMPTY / NULL ON ERROR (same as the omitted default) and KEEP QUOTES.
+    assertEqual(
+      "json_query(a, '$.b' KEEP QUOTES NULL ON EMPTY NULL ON ERROR)",
+      JsonQuery($"a", "$.b", StringType, JsonQueryWrapper.Without, JsonQueryQuotes.Keep,
+        JsonQueryBehavior.Null, JsonQueryBehavior.Null))
   }
 
   test("cast expressions") {
@@ -558,6 +652,14 @@ class ExpressionParserSuite extends AnalysisTest {
     assertEqual("`c`.a[b]", UnresolvedAttribute("c.a").getItem($"b"))
   }
 
+  test("invalid semi-structured extract path") {
+    checkError(
+      exception = parseException("c:['']"),
+      condition = "PARSE_SYNTAX_ERROR",
+      parameters = Map("error" -> "'['']'", "hint" -> ""),
+      queryContext = Array(ExpectedContext("c:['']", 0, 5)))
+  }
+
   test("parenthesis") {
     assertEqual("(a)", $"a")
     assertEqual("r * (a + b)", $"r" * ($"a" + $"b"))
@@ -681,8 +783,9 @@ class ExpressionParserSuite extends AnalysisTest {
     assertEqual("-interval '1 day 2 hour 3 minute 4.005006 second'", UnaryMinus(dtIntervalLiteral))
     checkError(
       exception = parseException("INTERVAL '1 year 2 second'"),
-      condition = "_LEGACY_ERROR_TEMP_0029",
-      parameters = Map("literal" -> "INTERVAL '1 year 2 second'"),
+      condition = "INVALID_INTERVAL_FORMAT.MIXED_YEAR_MONTH_AND_DAY_TIME_FIELDS",
+      sqlState = "22006",
+      parameters = Map("input" -> "1 year 2 second"),
       context = ExpectedContext(
         fragment = "INTERVAL '1 year 2 second'",
         start = 0,
@@ -740,6 +843,51 @@ class ExpressionParserSuite extends AnalysisTest {
         fragment = "GEO '(10,-6)'",
         start = 0,
         stop = 12))
+  }
+
+  test("SPARK-59182: typed literals trim the characters that String.trim removes") {
+    import org.apache.spark.sql.catalyst.util.TimestampNanosTestUtils._
+
+    val localDateTime = LocalDateTime.of(2016, 3, 11, 20, 54)
+    val localDateTimeWithNanos = localDateTime.withNano(123456789)
+    withSQLConf(
+      SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "true",
+      SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+      Seq(
+        ("DATE", "2016-03-11", Literal(Date.valueOf("2016-03-11"))),
+        ("TIME", "20:54:00", Literal(LocalTime.of(20, 54))),
+        ("TIME", "20:54:00.123456789",
+          Literal.create(LocalTime.of(20, 54, 0, 123456789), TimeType(9))),
+        ("TIMESTAMP", "2016-03-11 20:54:00", Literal(localDateTime.toInstant(ZoneOffset.UTC))),
+        ("TIMESTAMP_LTZ", "2016-03-11 20:54:00",
+          Literal(localDateTime.toInstant(ZoneOffset.UTC))),
+        ("TIMESTAMP_LTZ", "2016-03-11 20:54:00.123456789",
+          Literal(
+            instantToNanosVal(localDateTimeWithNanos.toInstant(ZoneOffset.UTC)),
+            TimestampLTZNanosType(9))),
+        ("TIMESTAMP_NTZ", "2016-03-11 20:54:00", Literal(localDateTime)),
+        ("TIMESTAMP_NTZ", "2016-03-11 20:54:00.123456789",
+          Literal(localDateTimeToNanosVal(localDateTimeWithNanos), TimestampNTZNanosType(9))),
+        ("INTERVAL", "1 year 2 month", Literal(Period.of(1, 2, 0))),
+        ("INTERVAL", "1 day 2 hour", Literal.create(Duration.ofHours(26), DT(DT.DAY, DT.HOUR)))
+      ).foreach { case (valueType, value, expected) =>
+        // The C0 control characters (U+0000 to U+001F) and spaces are trimmed.
+        assertEqual(valueType + " '\u0001 " + value + "\t'", expected)
+
+        // DEL (U+007F) is not trimmed, so the value is malformed.
+        Seq("\u007F" + value, value + "\u007F").foreach { input =>
+          val sqlText = valueType + " '" + input + "'"
+          checkError(
+            exception = parseException(sqlText),
+            condition = "INVALID_TYPED_LITERAL",
+            sqlState = "42604",
+            parameters = Map(
+              "valueType" -> ("\"" + valueType + "\""),
+              "value" -> ("'" + input + "'")),
+            context = ExpectedContext(fragment = sqlText, start = 0, stop = sqlText.length - 1))
+        }
+      }
+    }
   }
 
   test("literals") {
@@ -1134,8 +1282,9 @@ class ExpressionParserSuite extends AnalysisTest {
         } else {
           checkError(
             exception = parseException(s"interval $intervalStr"),
-            condition = "_LEGACY_ERROR_TEMP_0029",
-            parameters = Map("literal" -> "interval 3 monThs 4 dayS 22 sEcond 1 millisecond"),
+            condition = "INVALID_INTERVAL_FORMAT.MIXED_YEAR_MONTH_AND_DAY_TIME_FIELDS",
+            sqlState = "22006",
+            parameters = Map("input" -> "3 monThs 4 dayS 22 sEcond 1 millisecond"),
             context = ExpectedContext(
               fragment = s"interval $intervalStr",
               start = 0,

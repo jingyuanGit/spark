@@ -30,16 +30,18 @@ import java.util.concurrent.atomic.AtomicBoolean
 import scala.collection.mutable
 
 import org.apache.spark.{AccumulatorSuite, SPARK_DOC_ROOT, SparkArithmeticException, SparkDateTimeException, SparkException, SparkNumberFormatException, SparkRuntimeException}
+import org.apache.spark.internal.config.LEGACY_RANGE_PARTITIONER_RDD_ID_SEED
 import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
 import org.apache.spark.sql.catalyst.ExtendedAnalysisException
 import org.apache.spark.sql.catalyst.expressions.{CodegenObjectFactoryMode, GenericRow, Hex}
 import org.apache.spark.sql.catalyst.expressions.Cast._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Partial}
-import org.apache.spark.sql.catalyst.optimizer.{ConvertToLocalRelation, NestedColumnAliasingSuite}
+import org.apache.spark.sql.catalyst.optimizer.{ConvertToLocalRelation, EliminateOffsets, NestedColumnAliasingSuite, RewriteWithExpression}
 import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.catalyst.plans.logical.{LocalLimit, Project, RepartitionByExpression, Sort}
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.connector.catalog.CatalogManager.SESSION_CATALOG_NAME
+import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.{CommandResultExec, OneRowRelationExec, UnionExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.aggregate._
@@ -2701,11 +2703,12 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
         sql("SELECT nvl(1, 2, 3)")
       },
       condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+      sqlState = "42605",
       parameters = Map(
         "functionName" -> toSQLId("nvl"),
         "expectedNum" -> "2",
         "actualNum" -> "3",
-        "docroot" -> SPARK_DOC_ROOT
+        "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot
       ),
       context = ExpectedContext(
         start = 7,
@@ -3340,8 +3343,11 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
     // is duplicated *inside* operand 2 (not split across operands 2 and 3) so the failure shape
     // does not depend on how many operands the one-level peel happened to drop, and operand 3 is
     // non-foldable to keep it in the plan. skipForShortcutExpr must peel every leading AND/OR
-    // operand, not just one, to make this hold for three or more operands.
+    // operand, not just one, to make this hold for three or more operands. ANSI mode is pinned
+    // because that is what turns the extra evaluation into a failure: with it off the division
+    // returns null and both answers hold either way.
     withSQLConf(
+      SQLConf.ANSI_ENABLED.key -> "true",
       SQLConf.SUBEXPRESSION_ELIMINATION_ENABLED.key -> "true",
       SQLConf.SUBEXPRESSION_ELIMINATION_SKIP_FOR_SHORTCUT_EXPR.key -> "true") {
       val andQuery =
@@ -3351,6 +3357,51 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
       val orQuery =
         "select id == 0 or (1 / id + 1 / id) > 0 or id < 0 from range(0, 1, 1, 1)"
       checkAnswer(sql(orQuery), Row(true))
+    }
+  }
+
+  test("SPARK-59579: subexpression elimination respects a conditional the shortcut peel reaches") {
+    // The peel walks the leading AND operands to reach the CASE WHEN / IF, which is the one operand
+    // that is always evaluated. `1 / id` is repeated inside a single branch body, so it is shared
+    // with no other branch and runs only when that branch does. For id = 0 the other branch runs,
+    // so `1 / id` should never be computed. Recursing into every child of the expression the peel
+    // lands on hoisted it out of the branch, computing it for id = 0 and raising [DIVIDE_BY_ZERO].
+    // ANSI mode is pinned on because that is what turns the extra evaluation into a failure: with
+    // it off the division returns null, the branch still yields false, and the test would pass
+    // either way in the scheduled non-ANSI build.
+    withSQLConf(
+      SQLConf.ANSI_ENABLED.key -> "true",
+      SQLConf.SUBEXPRESSION_ELIMINATION_ENABLED.key -> "true",
+      SQLConf.SUBEXPRESSION_ELIMINATION_SKIP_FOR_SHORTCUT_EXPR.key -> "true") {
+      val caseWhenQuery = "select (case when id = 0 then false " +
+        "else (1 / id + 1 / id) > 0 end) and id >= 0 from range(0, 1, 1, 1)"
+      checkAnswer(sql(caseWhenQuery), Row(false))
+
+      val ifQuery =
+        "select if(id = 0, false, (1 / id + 1 / id) > 0) and id >= 0 from range(0, 1, 1, 1)"
+      checkAnswer(sql(ifQuery), Row(false))
+    }
+  }
+
+  test("SPARK-60418: subexpression elimination respects IN short-circuit") {
+    // `IN` evaluates the list elements until one matches, so an element past the match is never
+    // evaluated. `1 / id` is repeated inside such an element, so it is a common subexpression
+    // that only that element needs. For id = 0 the first element matches, so `1 / id` should
+    // never be computed; recursing into every child of the `IN` hoisted it out of the list and
+    // raised [DIVIDE_BY_ZERO]. The second query is the shape the JIRA reported, where two `IN`s
+    // share the element, so the element is common while neither `IN` is. ANSI mode is pinned on
+    // because that is what turns the extra evaluation into a failure: with it off the division
+    // returns null and both answers hold either way.
+    withSQLConf(
+      SQLConf.ANSI_ENABLED.key -> "true",
+      SQLConf.SUBEXPRESSION_ELIMINATION_ENABLED.key -> "true",
+      SQLConf.SUBEXPRESSION_ELIMINATION_SKIP_FOR_SHORTCUT_EXPR.key -> "true") {
+      val inQuery = "select id in (id, 1 / id + 1 / id) from range(0, 1, 1, 1)"
+      checkAnswer(sql(inQuery), Row(true))
+
+      val sharedQuery = "select id in (id, 1 / id), id in (id, 1 / id, 7) " +
+        "from range(0, 1, 1, 1)"
+      checkAnswer(sql(sharedQuery), Row(true, true))
     }
   }
 
@@ -4692,6 +4743,35 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
     }
   }
 
+  test("SPARK-60943: Don't eliminate a cast from DECIMAL(19, 0) to BIGINT which can overflow") {
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      withTable("dt") {
+        sql("create table dt using parquet as select 9999999999999999999BD as d")
+        val msg = intercept[SparkArithmeticException] {
+          sql("select cast(cast(d as bigint) as double) from dt").collect()
+        }.getMessage
+        assert(msg.contains("[CAST_OVERFLOW]"))
+      }
+    }
+  }
+
+  test("SPARK-60943: Don't unwrap a comparison on a cast from DECIMAL(19, 0) to BIGINT") {
+    withTable("dt") {
+      sql("create table dt using parquet as select 9999999999999999999BD as d")
+      Seq("true", "false").foreach { ansi =>
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+          checkAnswer(sql("select try_cast(d as bigint) is not null from dt"), Row(false))
+          val query = sql("select d from dt where cast(d as bigint) > 0")
+          if (ansi == "true") {
+            intercept[SparkArithmeticException](query.collect())
+          } else {
+            checkAnswer(query, Seq.empty)
+          }
+        }
+      }
+    }
+  }
+
   test("SPARK-40903: Don't reorder Add for canonicalize if it is decimal type") {
     val tableName = "decimalTable"
     withTable(tableName) {
@@ -4939,18 +5019,21 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
   }
 
   test("SPARK-49659: Unsupported scalar subqueries in VALUES") {
-    checkError(
-      exception = intercept[AnalysisException](
-        sql("SELECT * FROM VALUES ((SELECT 1) + (SELECT 2))")
-      ),
-      condition = "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.SCALAR_SUBQUERY_IN_VALUES",
-      parameters = Map(),
-      context = ExpectedContext(
-        fragment = "VALUES ((SELECT 1) + (SELECT 2))",
-        start = 14,
-        stop = 45
+    withSQLConf(SQLConf.INLINE_TABLE_NON_FOLDABLE_EXPRESSIONS_ENABLED.key -> "false") {
+      checkError(
+        exception = intercept[AnalysisException](
+          sql("SELECT * FROM VALUES ((SELECT 1) + (SELECT 2))")
+        ),
+        condition = "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.SCALAR_SUBQUERY_IN_VALUES",
+        parameters = Map(),
+        context = ExpectedContext(
+          fragment = "VALUES ((SELECT 1) + (SELECT 2))",
+          start = 14,
+          stop = 45
+        )
       )
-    )
+    }
+    checkAnswer(sql("SELECT * FROM VALUES ((SELECT 1) + (SELECT 2))"), Row(3))
   }
 
   test("SPARK-49743: OptimizeCsvJsonExpr does not change schema when pruning struct") {
@@ -5156,6 +5239,249 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
       sql("SELECT col1 + rand() FROM VALUES(1) GROUP BY 1")
       sql("SELECT rand() FROM VALUES(1) GROUP BY ALL")
       sql("SELECT col1 - rand() FROM VALUES(1) GROUP BY ALL")
+    }
+  }
+
+  test("SPARK-57353: CUBE with ORDER BY - single pass resolver (tentative fallback)") {
+    // ORDER BY + grouping analytics throws ExplicitlyUnsupportedResolverFeature in pure
+    // single-pass (SPARK-57346). In tentative mode, the HybridAnalyzer falls back to legacy.
+    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "true") {
+      checkAnswer(
+        sql(
+          """SELECT a, SUM(b) as s FROM VALUES (1,10),(1,20),(2,30) AS t(a,b)
+            |GROUP BY CUBE(a) ORDER BY s""".stripMargin),
+        Row(1, 30) :: Row(2, 30) :: Row(null, 60) :: Nil)
+    }
+  }
+
+  test("SPARK-57353: ROLLUP with HAVING - single pass resolver (tentative fallback)") {
+    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "true") {
+      checkAnswer(
+        sql(
+          """SELECT a, SUM(b) FROM VALUES (1,10),(1,20),(2,30) AS t(a,b)
+            |GROUP BY ROLLUP(a) HAVING SUM(b) > 30""".stripMargin),
+        Row(null, 60) :: Nil)
+    }
+  }
+
+  test("SPARK-57353: GROUPING SETS with ORDER BY - single pass resolver (tentative fallback)") {
+    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "true") {
+      checkAnswer(
+        sql(
+          """SELECT a, b, SUM(b) as s FROM VALUES (1,10),(1,20),(2,30) AS t(a,b)
+            |GROUP BY a, b GROUPING SETS ((a, b), (a)) ORDER BY s""".stripMargin),
+        Row(1, 10, 10) :: Row(1, 20, 20) :: Row(1, null, 30) ::
+          Row(2, 30, 30) :: Row(2, null, 30) :: Nil)
+    }
+  }
+
+  test("SPARK-57353: CUBE with NULL grouping columns - single pass resolver (tentative fallback)") {
+    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "true") {
+      checkAnswer(
+        sql(
+          """SELECT a, SUM(b) as s FROM VALUES (1,10),(null,20),(2,30) AS t(a,b)
+            |GROUP BY CUBE(a) ORDER BY s""".stripMargin),
+        Row(1, 10) :: Row(null, 20) :: Row(2, 30) :: Row(null, 60) :: Nil)
+    }
+  }
+
+  test("SPARK-57353: ROLLUP with HAVING filtering all rows - single pass resolver" +
+      " (tentative fallback)") {
+    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "true") {
+      checkAnswer(
+        sql(
+          """SELECT a, SUM(b) FROM VALUES (1,10),(1,20),(2,30) AS t(a,b)
+            |GROUP BY ROLLUP(a) HAVING SUM(b) > 100""".stripMargin),
+        Nil)
+    }
+  }
+
+  test("SPARK-57353: CUBE with multiple aggregates in ORDER BY - single pass resolver" +
+      " (tentative fallback)") {
+    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "true") {
+      checkAnswer(
+        sql(
+          """SELECT a, SUM(b) as s, COUNT(b) as c
+            |FROM VALUES (1,10),(1,20),(2,30) AS t(a,b)
+            |GROUP BY CUBE(a) ORDER BY COUNT(b), SUM(b)""".stripMargin),
+        Row(2, 30, 1) :: Row(1, 30, 2) :: Row(null, 60, 3) :: Nil)
+    }
+  }
+
+  test("SPARK-57353: multi-column ROLLUP with HAVING - single pass resolver (tentative fallback" +
+      ", SPARK-57346)") {
+    // SPARK-57346: multi-column ROLLUP with HAVING previously produced wrong results (1 row
+    // instead of 4) in pure single-pass. Now throws ExplicitlyUnsupportedResolverFeature so
+    // tentative mode falls back to legacy for correct results.
+    val query =
+      """SELECT a, b, SUM(b) FROM VALUES (1,10),(1,20),(2,30) AS t(a,b)
+        |GROUP BY ROLLUP(a, b) HAVING SUM(b) > 25""".stripMargin
+    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "true") {
+      val legacyResult = withSQLConf(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+        sql(query).collect().toSeq
+      }
+      checkAnswer(sql(query), legacyResult)
+    }
+  }
+
+  test("SPARK-57353: missing-aggregation still detected after GROUPING SETS expansion") {
+    // Confirms aggregate-expression validation still fires: column 'b' is not in GROUP BY
+    // ROLLUP(a) and is not aggregated, so MISSING_AGGREGATION should be raised.
+    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "true") {
+      val ex = intercept[AnalysisException] {
+        sql(
+          """SELECT a, b, SUM(b) FROM VALUES (1,10),(1,20),(2,30) AS t(a,b)
+            |GROUP BY ROLLUP(a) HAVING SUM(b) > 10""".stripMargin).collect()
+      }
+      assert(ex.getCondition === "MISSING_AGGREGATION")
+    }
+  }
+
+  test("SPARK-57353: LCA with GROUPING SETS - single pass resolver") {
+    // LCA + grouping analytics throws ExplicitlyUnsupportedResolverFeature in single-pass mode.
+    // In tentative mode, the HybridAnalyzer catches it and falls back to legacy for correct
+    // results.
+    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "true") {
+      checkAnswer(
+        sql(
+          """SELECT a, SUM(b) as total, total + 1
+            |FROM VALUES (1,10),(1,20),(2,30) AS t(a,b)
+            |GROUP BY CUBE(a) ORDER BY total""".stripMargin),
+        Row(1, 30, 31) :: Row(2, 30, 31) :: Row(null, 60, 61) :: Nil)
+    }
+  }
+
+  test("SPARK-57353: legacy analyzer handles CUBE/ROLLUP/GROUPING SETS correctly") {
+    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false") {
+      checkAnswer(
+        sql(
+          """SELECT a, SUM(b) as s FROM VALUES (1,10),(1,20),(2,30) AS t(a,b)
+            |GROUP BY CUBE(a) ORDER BY s""".stripMargin),
+        Row(1, 30) :: Row(2, 30) :: Row(null, 60) :: Nil)
+      checkAnswer(
+        sql(
+          """SELECT a, SUM(b) FROM VALUES (1,10),(1,20),(2,30) AS t(a,b)
+            |GROUP BY ROLLUP(a) HAVING SUM(b) > 30""".stripMargin),
+        Row(null, 60) :: Nil)
+    }
+  }
+
+  test("SPARK-57353: nested aggregate with GROUPING SETS is rejected") {
+    // Confirms aggregate-expression validation (nested agg check) still fires with grouping sets.
+    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "true") {
+      val ex = intercept[AnalysisException] {
+        sql(
+          """SELECT a, SUM(COUNT(b)) FROM VALUES (1,10),(1,20),(2,30) AS t(a,b)
+            |GROUP BY CUBE(a)""".stripMargin).collect()
+      }
+      assert(ex.getCondition === "NESTED_AGGREGATE_FUNCTION")
+    }
+  }
+
+  test("SPARK-57353: GROUPING SETS with empty grouping list - all rows") {
+    // GROUPING SETS (()) produces a single grand-total row.
+    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "true") {
+      QueryTest.checkAnswer(
+        sql(
+          """SELECT SUM(b) as s FROM VALUES (1,10),(1,20),(2,30) AS t(a,b)
+            |GROUP BY a GROUPING SETS (())""".stripMargin),
+        Row(60) :: Nil,
+        checkToRDD = false)
+    }
+  }
+
+  test("SPARK-59019: BETWEEN succeeds when RewriteWithExpression is in excludedRules") {
+    // RewriteWithExpression is non-excludable, so adding it to excludedRules has no effect.
+    // Before the fix, this threw INTERNAL_ERROR because With nodes reached codegen.
+    withSQLConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key ->
+      RewriteWithExpression.ruleName) {
+      checkAnswer(
+        sql("SELECT x BETWEEN 1 AND 2 AS in_range FROM (VALUES (1)) AS t(x)"),
+        Row(true))
+      checkAnswer(
+        sql("SELECT x BETWEEN 1 AND 2 AS in_range FROM (VALUES (3)) AS t(x)"),
+        Row(false))
+    }
+  }
+
+  test("SPARK-59044: OFFSET 0 succeeds when EliminateOffsets is in excludedRules") {
+    // EliminateOffsets normally removes an OFFSET 0 (a no-op) before physical planning. When the
+    // rule is excluded the Offset node survives; before the fix this failed the assertion in
+    // CollectLimitExec/GlobalLimitExec during physical planning.
+    withSQLConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> EliminateOffsets.ruleName) {
+      // Collected to the driver -> SpecialLimits -> CollectLimitExec path.
+      checkAnswer(sql("SELECT 1 AS x OFFSET 0"), Row(1))
+      // Non-terminal OFFSET 0 -> BasicOperators -> GlobalLimitExec path.
+      checkAnswer(
+        sql("SELECT * FROM (SELECT id FROM range(3) OFFSET 0) ORDER BY id"),
+        Seq(Row(0), Row(1), Row(2)))
+    }
+  }
+
+  // Runs a REPEATABLE sample over ORDER BY twice, and once as a CTE read twice in one query.
+  private def repeatableSampleOverOrderBy(): (Set[Long], Set[Long], Long) = {
+    var result: (Set[Long], Set[Long], Long) = null
+    withTable("t") {
+      spark.range(0, 20000, 1, 4).selectExpr("id AS k", "concat('v', id) AS v")
+        .write.format("parquet").saveAsTable("t")
+      withSQLConf(
+          SQLConf.SHUFFLE_PARTITIONS.key -> "4",
+          SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "false",
+          SQLConf.RANGE_EXCHANGE_SAMPLE_SIZE_PER_PARTITION.key -> "100") {
+        val sampled = "(SELECT * FROM (SELECT * FROM t ORDER BY k) " +
+          "TABLESAMPLE (10 PERCENT) REPEATABLE (42))"
+        def run(): Set[Long] = sql(s"SELECT k FROM $sampled").collect().map(_.getLong(0)).toSet
+        val leftover = sql(s"WITH s AS $sampled SELECT count(*) FROM " +
+          "(SELECT k FROM s EXCEPT SELECT k FROM s WHERE v IS NOT NULL)").head().getLong(0)
+        result = (run(), run(), leftover)
+      }
+    }
+    result
+  }
+
+  test("SPARK-61561: TABLESAMPLE REPEATABLE over ORDER BY returns the same rows " +
+      "on every execution") {
+    val (first, second, leftover) = repeatableSampleOverOrderBy()
+    assert(first.size > 1000 && first.size < 3000)
+    assert(first === second && leftover === 0L)
+  }
+
+  test("SPARK-61561: with the legacy RDD-id seed on, TABLESAMPLE REPEATABLE over ORDER BY " +
+      "can return different rows across executions") {
+    withSparkContextConf(LEGACY_RANGE_PARTITIONER_RDD_ID_SEED.key -> "true") {
+      val (first, second, leftover) = repeatableSampleOverOrderBy()
+      assert(first !== second)
+      assert(leftover > 0L)
+    }
+  }
+
+  test("SPARK-62092: a limit pushed into an outer join keeps the top rows of ORDER BY LIMIT") {
+    // sorted_t has four files of 250 values each, in descending order, so no file starts with 0
+    // to 4. A local limit in place of LIMIT 5 would keep the first rows of each file.
+    withSQLConf(
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "false",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "4") {
+      withTable("sorted_t", "join_r") {
+        sql("CREATE TABLE sorted_t USING parquet AS SELECT id AS a FROM range(999, -1, -1, 4)")
+        sql("CREATE TABLE join_r USING parquet AS SELECT id AS b FROM range(0, 1000, 1, 4)")
+        val top5 = "(SELECT a FROM sorted_t ORDER BY a LIMIT 5)"
+        Seq(
+          s"SELECT l.a FROM $top5 l LEFT JOIN join_r r ON l.a = r.b LIMIT 3",
+          s"SELECT l.a FROM join_r r RIGHT JOIN $top5 l ON l.a = r.b LIMIT 3").foreach { query =>
+          val rows = sql(query).collect().map(_.getLong(0))
+          assert(rows.length == 3 && rows.forall(_ < 5), rows.mkString(", "))
+        }
+      }
     }
   }
 }

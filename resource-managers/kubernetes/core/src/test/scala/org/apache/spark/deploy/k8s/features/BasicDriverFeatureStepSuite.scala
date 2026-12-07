@@ -143,6 +143,15 @@ class BasicDriverFeatureStepSuite extends SparkFunSuite {
     assert(featureStep.getAdditionalPodSystemProperties() === expectedSparkConf)
   }
 
+  test("SPARK-58926: SPARK_USER reflects --proxy-user when set") {
+    val sparkConf = new SparkConf().set(CONTAINER_IMAGE, "spark-driver:latest")
+    val conf = KubernetesTestConf.createDriverConf(
+      sparkConf = sparkConf, proxyUser = Some("alice"))
+    val pod = new BasicDriverFeatureStep(conf).configurePod(SparkPod.initialPod())
+    val sparkUser = pod.container.getEnv.asScala.find(_.getName == ENV_SPARK_USER).map(_.getValue)
+    assert(sparkUser === Some("alice"))
+  }
+
   test("Set allowPrivilegeEscalation to false on the driver container by default") {
     val sparkConf = new SparkConf().set(CONTAINER_IMAGE, "spark-driver:latest")
     val conf = KubernetesTestConf.createDriverConf(sparkConf = sparkConf)
@@ -228,8 +237,7 @@ class BasicDriverFeatureStepSuite extends SparkFunSuite {
   Seq(
     ("java", JavaMainAppResource(None), None, driverDefault, oldConfigDefault),
     ("python default", PythonMainAppResource(null), None, nonJvm, nonJvm),
-    ("python w/ override", PythonMainAppResource(null), Some(0.9d), 0.9d, nonJvm),
-    ("r default", RMainAppResource(null), None, nonJvm, nonJvm)
+    ("python w/ override", PythonMainAppResource(null), Some(0.9d), 0.9d, nonJvm)
   ).foreach { case (name, resource, factor, expectedFactor, expectedPropFactor) =>
     test(s"memory overhead factor new config: $name") {
       // Choose a driver memory where the default memory overhead is > MEMORY_OVERHEAD_MIN_MIB
@@ -259,8 +267,7 @@ class BasicDriverFeatureStepSuite extends SparkFunSuite {
   Seq(
     ("java", JavaMainAppResource(None), None, driverDefault),
     ("python default", PythonMainAppResource(null), None, nonJvm),
-    ("python w/ override", PythonMainAppResource(null), Some(0.9d), 0.9d),
-    ("r default", RMainAppResource(null), None, nonJvm)
+    ("python w/ override", PythonMainAppResource(null), Some(0.9d), 0.9d)
   ).foreach { case (name, resource, factor, expectedFactor) =>
     test(s"memory overhead factor old config: $name") {
       // Choose a driver memory where the default memory overhead is > MEMORY_OVERHEAD_MIN_MIB
@@ -473,6 +480,44 @@ class BasicDriverFeatureStepSuite extends SparkFunSuite {
     assert(amountAndFormat(requests("memory")) === "5500Mi")
     val limits = resourceRequirements.getLimits.asScala
     assert(amountAndFormat(limits("memory")) === "5500Mi")
+  }
+
+  test("SPARK-58202: containerPort entries are skipped when the corresponding Spark port is 0") {
+    val sparkConf = new SparkConf()
+      .set(CONTAINER_IMAGE, "spark-driver:latest")
+      .set(KUBERNETES_DRIVER_POD_NAME, "spark-driver-pod")
+      .set(DRIVER_PORT, 0)
+      .set(DRIVER_BLOCK_MANAGER_PORT, 0)
+      .set(UI_PORT, 0)
+      .set(CONNECT_GRPC_BINDING_PORT, "0")
+    val kubernetesConf: KubernetesDriverConf = KubernetesTestConf.createDriverConf(
+      sparkConf = sparkConf,
+      environment = DRIVER_ENVS,
+      annotations = DRIVER_ANNOTATIONS)
+
+    val featureStep = new BasicDriverFeatureStep(kubernetesConf)
+    val configuredPod = featureStep.configurePod(SparkPod.initialPod())
+    assert(configuredPod.container.getPorts.isEmpty)
+  }
+
+  test("SPARK-58202: containerPort entries include only ports with non-zero values") {
+    val sparkConf = new SparkConf()
+      .set(CONTAINER_IMAGE, "spark-driver:latest")
+      .set(KUBERNETES_DRIVER_POD_NAME, "spark-driver-pod")
+      .set(DRIVER_PORT, 9000)
+      .set(DRIVER_BLOCK_MANAGER_PORT, 0)
+      .set(UI_PORT, 4040)
+      .set(CONNECT_GRPC_BINDING_PORT, "0")
+    val kubernetesConf: KubernetesDriverConf = KubernetesTestConf.createDriverConf(
+      sparkConf = sparkConf,
+      environment = DRIVER_ENVS,
+      annotations = DRIVER_ANNOTATIONS)
+
+    val featureStep = new BasicDriverFeatureStep(kubernetesConf)
+    val configuredPod = featureStep.configurePod(SparkPod.initialPod())
+    val portsByName = configuredPod.container.getPorts.asScala
+      .map(cp => cp.getName -> cp.getContainerPort).toMap
+    assert(portsByName === Map(DRIVER_PORT_NAME -> 9000, UI_PORT_NAME -> 4040))
   }
 
 

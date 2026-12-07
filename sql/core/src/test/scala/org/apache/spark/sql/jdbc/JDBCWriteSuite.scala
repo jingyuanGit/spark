@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.jdbc
 
-import java.sql.{Date, DriverManager, Timestamp}
+import java.sql.{Date, DriverManager, SQLException, Timestamp}
 import java.time.{Instant, LocalDate}
 import java.util.Properties
 
@@ -26,17 +26,14 @@ import scala.jdk.CollectionConverters._
 
 import org.scalatest.BeforeAndAfter
 
-import org.apache.spark.SparkException
+import org.apache.spark.{SparkIllegalArgumentException, SparkRuntimeException}
 import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
-import org.apache.spark.sql.{AnalysisException, Column, DataFrame, Row, SaveMode}
-import org.apache.spark.sql.catalyst.expressions.Literal
+import org.apache.spark.sql.{AnalysisException, DataFrame, Row, SaveMode}
 import org.apache.spark.sql.catalyst.parser.ParseException
-import org.apache.spark.sql.classic.ClassicConversions._
 import org.apache.spark.sql.execution.datasources.jdbc.{JDBCOptions, JdbcUtils}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
-import org.apache.spark.unsafe.types.TimestampNanosVal
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.Utils
 
@@ -330,23 +327,19 @@ class JDBCWriteSuite extends SharedSparkSession with BeforeAndAfter {
   test("save errors if dbtable is not specified") {
     val df = spark.createDataFrame(sparkContext.parallelize(arr2x2), schema2)
 
-    val e1 = intercept[RuntimeException] {
-      df.write.format("jdbc")
-        .option("url", url1)
-        .options(properties.asScala)
-        .save()
-    }.getMessage
-    assert(e1.contains("Option 'dbtable' or 'query' is required"))
-
-    val e2 = intercept[RuntimeException] {
-      df.write.format("jdbc")
-        .option("url", url1)
-        .options(properties.asScala)
-        .option("query", "select * from TEST.SAVETEST")
-        .save()
-    }.getMessage
-    val msg = "Option 'dbtable' is required. Option 'query' is not applicable while writing."
-    assert(e2.contains(msg))
+    Seq(Map.empty[String, String], Map("query" -> "select * from TEST.SAVETEST")).foreach { opts =>
+      checkError(
+        exception = intercept[SparkIllegalArgumentException] {
+          df.write.format("jdbc")
+            .option("url", url1)
+            .options(properties.asScala)
+            .options(opts)
+            .save()
+        },
+        condition = "JDBC_WRITE_TABLE_OPTION_MISSING",
+        sqlState = Some("42616"),
+        parameters = Map("option" -> "\"dbtable\""))
+    }
   }
 
   test("save errors if wrong user/password combination") {
@@ -573,10 +566,20 @@ class JDBCWriteSuite extends SharedSparkSession with BeforeAndAfter {
   }
 
   test("SPARK-19726: INSERT null to a NOT NULL column") {
-    val e = intercept[SparkException] {
-      sql("INSERT INTO PEOPLE1 values (null, null)")
-    }.getMessage
-    assert(e.contains("NULL not allowed for column \"NAME\""))
+    val e = intercept[SparkRuntimeException] {
+      sql("INSERT INTO PEOPLE1 values (null, 1)")
+    }
+    checkError(
+      exception = e,
+      condition = "FAILED_JDBC.WRITE",
+      sqlState = Some("HV000"),
+      parameters = Map(
+        "url" -> JDBCOptions.redactUrl(url1, SQLConf.get.stringRedactionPattern),
+        "tableName" -> "TEST.PEOPLE1"))
+    assert(e.getCause.isInstanceOf[SQLException])
+    val cause = e.getCause.asInstanceOf[SQLException]
+    assert(cause.getSQLState == "23502")
+    assert(cause.getMessage.contains("NULL not allowed for column \"NAME\""))
   }
 
   ignore("SPARK-23856 Spark jdbc setQueryTimeout option") {
@@ -587,14 +590,21 @@ class JDBCWriteSuite extends SharedSparkSession with BeforeAndAfter {
     // checks the timeout of an entire batch in a driver side. So, the test below fails because
     // this test suite depends on the h2 JDBC driver and the JDBC write path internally
     // uses `executeBatch`.
-    val errMsg = intercept[SparkException] {
+    val error = intercept[SparkRuntimeException] {
       spark.range(10000000L).selectExpr("id AS k", "id AS v").coalesce(1).write
         .mode(SaveMode.Overwrite)
         .option("queryTimeout", 1)
         .option("batchsize", Int.MaxValue)
         .jdbc(url1, "TEST.TIMEOUTTEST", properties)
-    }.getMessage
-    assert(errMsg.contains("Statement was canceled or the session timed out"))
+    }
+    checkError(
+      exception = error,
+      condition = "FAILED_JDBC.WRITE",
+      sqlState = Some("HV000"),
+      parameters = Map(
+        "url" -> JDBCOptions.redactUrl(url1, SQLConf.get.stringRedactionPattern),
+        "tableName" -> "TEST.TIMEOUTTEST"))
+    assert(error.getCause.getMessage.contains("Statement was canceled or the session timed out"))
   }
 
   test("metrics") {
@@ -701,22 +711,45 @@ class JDBCWriteSuite extends SharedSparkSession with BeforeAndAfter {
       === java.sql.Timestamp.valueOf("2020-02-02 04:13:14.56789"))
   }
 
-  test("SPARK-57166: nanosecond timestamp types are not supported in JDBC write") {
+  test("SPARK-57460: JDBC nanosecond timestamp write round-trip") {
     withSQLConf(SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "true") {
-      Seq(TimestampNTZNanosType(9), TimestampLTZNanosType(9)).foreach { nanosType =>
-        // The nanos literal is built directly from its internal value to avoid relying on
-        // cast/parser support.
-        val nanosLiteral = Literal.create(new TimestampNanosVal(0L, 0.toShort), nanosType)
-        val df = spark.range(1).select(Column(nanosLiteral).as("ts"))
-        checkErrorMatchPVals(
-          exception = intercept[AnalysisException] {
-            df.write.jdbc(url, "TEST.NANOSTYPES", new Properties())
-          },
-          condition = "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE",
-          parameters = Map(
-            "columnName" -> "`ts`",
-            "columnType" -> java.util.regex.Pattern.quote(s""""${nanosType.sql}""""),
-            "format" -> ".*"))
+      Seq(7, 8, 9).foreach { precision =>
+        // TIMESTAMP_NTZ(p): write a LocalDateTime, read it back as a nanos NTZ column.
+        val ntzTable = "TEST.NANOS_NTZ"
+        val ldt = java.time.LocalDateTime.of(2020, 2, 2, 4, 13, 14, 123456789)
+        val ntzSchema = new StructType().add("t", TimestampNTZNanosType(precision))
+        val ntzDf = spark.createDataFrame(
+          spark.sparkContext.parallelize(Seq(Row(ldt))), ntzSchema)
+        ntzDf.write.mode(SaveMode.Overwrite).jdbc(url, ntzTable, new Properties())
+        val ntzReadBack = spark.read
+          .option("preferTimestampNanos", "true")
+          .option("preferTimestampNTZ", "true")
+          .jdbc(url, ntzTable, new Properties())
+        assert(ntzReadBack.schema.fields(0).dataType === TimestampNTZNanosType(precision))
+        val expectedNtz = precision match {
+          case 7 => java.time.LocalDateTime.of(2020, 2, 2, 4, 13, 14, 123456700)
+          case 8 => java.time.LocalDateTime.of(2020, 2, 2, 4, 13, 14, 123456780)
+          case 9 => ldt
+        }
+        assert(ntzReadBack.collect()(0).getAs[java.time.LocalDateTime](0) === expectedNtz)
+
+        // TIMESTAMP_LTZ(p): write an Instant, read it back as a nanos LTZ column.
+        val ltzTable = "TEST.NANOS_LTZ"
+        val instant = java.time.Instant.parse("2020-02-02T12:13:14.123456789Z")
+        val ltzSchema = new StructType().add("t", TimestampLTZNanosType(precision))
+        val ltzDf = spark.createDataFrame(
+          spark.sparkContext.parallelize(Seq(Row(instant))), ltzSchema)
+        ltzDf.write.mode(SaveMode.Overwrite).jdbc(url, ltzTable, new Properties())
+        val ltzReadBack = spark.read
+          .option("preferTimestampNanos", "true")
+          .jdbc(url, ltzTable, new Properties())
+        assert(ltzReadBack.schema.fields(0).dataType === TimestampLTZNanosType(precision))
+        val expectedLtz = precision match {
+          case 7 => java.time.Instant.parse("2020-02-02T12:13:14.123456700Z")
+          case 8 => java.time.Instant.parse("2020-02-02T12:13:14.123456780Z")
+          case 9 => instant
+        }
+        assert(ltzReadBack.collect()(0).getAs[java.time.Instant](0) === expectedLtz)
       }
     }
   }
